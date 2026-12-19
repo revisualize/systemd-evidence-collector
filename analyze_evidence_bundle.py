@@ -4,7 +4,7 @@
 Safety boundary:
 - Reads only the explicit bundle directory.
 - Does not invoke subprocesses, network requests, or system-management APIs.
-- Does not prescribe state-changing operations or assert a root cause.
+- Does not prescribe state-changing operations or assert a cause.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
 
-ANALYZER_VERSION = "0.11.0"
+ANALYZER_VERSION = "0.11.1"
 SCHEMA_VERSION = "1.2"
 # Only the schema this validator actually implements. Earlier bundles kept the
 # collection records outside the manifest, so the coverage rules below would
@@ -392,6 +392,14 @@ def validate_bundle(bundle: Path, metadata: dict[str, Any]) -> tuple["DraftValid
                 row_verified = False
         if row_verified:
             verified_manifest_names.add(name)
+
+    # The collector always writes these three records, so a bundle without one
+    # is incomplete however well its manifest agrees with what is left.
+    for record in ("command-outcomes.tsv", "collection.json", "collector-summary.md"):
+        record_path = bundle / record
+        if record_path.is_symlink() or not record_path.is_file():
+            errors.append(f"Required collection record is missing or unsafe: {record}")
+            manifest_valid = False
 
     # The manifest has to cover the interpretation records too, and it has to
     # agree with command-outcomes.tsv. A manifest that silently omits an
@@ -901,7 +909,7 @@ def render_markdown(
         f"| **Computed manifest.tsv sha256** | `{manifest_digest}` |",
         f"| **Validation status** | **{validation.status}** |",
         "",
-        "> This report is evidence-linked and observational, with bounded review guidance. It identifies no root cause and authorizes no restart, reload, reset, or other state-changing action.",
+        "> This report is evidence-linked and observational, with bounded review guidance. It names no cause and authorizes no restart, reload, reset, or other state-changing action.",
         "",
         "## Parsed State Facts",
         "",

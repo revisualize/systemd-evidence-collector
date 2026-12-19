@@ -1,5 +1,5 @@
 {
-  "analysis_version": "0.11.0",
+  "analysis_version": "0.11.1",
   "facts": {
     "ActiveState": "failed",
     "DropInPaths": "",
@@ -55,7 +55,7 @@
   ],
   "schema_version": "1.2",
   "source_bundle": {
-    "collected_at_utc": "20260925T015333Z",
+    "collected_at_utc": "20261213T013808Z",
     "manifest_valid": true,
     "metadata_trusted": true,
     "outcomes_valid": true,

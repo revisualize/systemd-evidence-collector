@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -630,6 +631,136 @@ class AnalyzerFixtureTests(unittest.TestCase):
                     .read_text(encoding="utf-8")
                 )
                 self.assertEqual(report["analysis_version"], ANALYZER_VERSION)
+
+    def test_outputs_state_no_cause_and_no_action_in_plain_words(self) -> None:
+        """Summary and report say they name no cause and authorize no action.
+
+        Checked where each statement belongs: the summary's closing paragraph
+        and the report banner directly above the parsed state facts. Fresh
+        output comes from the fixtures setUpModule regenerates with the
+        collector, and from an analyzer run here; the committed examples and
+        the two tool sources are checked too. The retired phrase is built from
+        two words so that a plain text search of the repository finds no copy
+        of it here.
+        """
+        retired_phrase = " ".join(("root", "cause"))
+        summary_sentence = (
+            "This bundle is observational. The collector names no cause and does not "
+            "authorize a restart, reload, reset, or other state-changing action."
+        )
+        report_sentence = (
+            "It names no cause and authorizes no restart, reload, reset, or other "
+            "state-changing action."
+        )
+
+        def closing_paragraph(path: Path) -> str:
+            paragraphs = path.read_text(encoding="utf-8").strip().split("\n\n")
+            return " ".join(paragraphs[-1].split())
+
+        def banner_block(path: Path) -> str:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            heading = lines.index("## Parsed State Facts")
+            self.assertEqual(lines[heading - 1], "", f"{path}: no blank line above the facts heading")
+            self.assertTrue(lines[heading - 2].startswith("> "), f"{path}: no banner above the facts heading")
+            return " ".join(lines[heading - 2].split())
+
+        def whole_text(path: Path) -> str:
+            return path.read_text(encoding="utf-8").lower()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            subprocess.run(
+                [sys.executable, str(ANALYZER), "--bundle", str(FIXTURES / "failed_config"),
+                 "--output-dir", temp_dir],
+                check=True, capture_output=True, text=True,
+            )
+            fresh_report_path = next(Path(temp_dir).glob("report-*")) / "analysis.md"
+            fresh_report = (banner_block(fresh_report_path), whole_text(fresh_report_path))
+        summary_paths = {"fresh summary": FIXTURES / "failed_config" / "collector-summary.md"}
+        report_texts = {"fresh report": fresh_report}
+        for scenario in ("failed_config", "ignored_directive"):
+            summary_paths[f"committed summary {scenario}"] = (
+                PROJECT_ROOT / "examples" / f"evidence_bundle_{scenario}" / "collector-summary.md"
+            )
+            committed_report = PROJECT_ROOT / "examples" / f"analysis_report_{scenario}" / "analysis.md"
+            report_texts[f"committed report {scenario}"] = (banner_block(committed_report), whole_text(committed_report))
+        for label, path in summary_paths.items():
+            with self.subTest(output=label):
+                self.assertIn(summary_sentence, closing_paragraph(path))
+                self.assertNotIn(retired_phrase, whole_text(path))
+        for label, (banner, text) in report_texts.items():
+            with self.subTest(output=label):
+                self.assertIn(report_sentence, banner)
+                self.assertNotIn(retired_phrase, text)
+        for source in ("collect_systemd_evidence.sh", "analyze_evidence_bundle.py"):
+            with self.subTest(source=source):
+                self.assertNotIn(retired_phrase, (PROJECT_ROOT / source).read_text(encoding="utf-8").lower())
+
+    def test_a_bundle_with_nothing_to_read_exits_nonzero_without_a_report(self) -> None:
+        """An empty bundle directory is refused, and no report claims it was checked."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            empty_bundle = Path(temp_dir) / "empty_bundle"
+            empty_bundle.mkdir()
+            output_directory = Path(temp_dir) / "reports"
+            completed = subprocess.run(
+                [sys.executable, str(ANALYZER), "--bundle", str(empty_bundle),
+                 "--output-dir", str(output_directory)],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(completed.returncode, 3, completed.stderr)
+            self.assertIn("collection.json", completed.stderr)
+            self.assertFalse(output_directory.exists(), "an unreadable bundle created an output directory")
+            self.assertNotIn("report created", completed.stdout)
+
+    def test_a_bundle_without_its_summary_is_invalid_even_when_the_manifest_agrees(self) -> None:
+        """The collector always writes collector-summary.md, so a bundle without it is invalid.
+
+        The summary is removed together with its manifest row, and collection.json
+        and the manifest anchor are rehashed, so every digest still agrees. Only
+        the rule that the three collection records must exist can catch it.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bundle = Path(temp_dir) / "bundle"
+            shutil.copytree(FIXTURES / "failed_config", bundle)
+            (bundle / "collector-summary.md").unlink()
+            metadata = json.loads((bundle / "collection.json").read_text(encoding="utf-8"))
+            metadata["artifact_count"] -= 1
+            (bundle / "collection.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+            kept_rows = []
+            for line in (bundle / "manifest.tsv").read_text(encoding="utf-8").splitlines():
+                fields = line.split("\t")
+                if fields[0] == "collector-summary.md":
+                    continue
+                if fields[0] == "collection.json":
+                    data = (bundle / "collection.json").read_bytes()
+                    fields[1] = hashlib.sha256(data).hexdigest()
+                    fields[2] = str(len(data))
+                kept_rows.append("\t".join(fields))
+            (bundle / "manifest.tsv").write_text("\n".join(kept_rows) + "\n", encoding="utf-8")
+            anchor = (bundle / "manifest.sha256").read_text(encoding="utf-8")
+            (bundle / "manifest.sha256").write_text(
+                hashlib.sha256((bundle / "manifest.tsv").read_bytes()).hexdigest() + anchor[64:],
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [sys.executable, str(ANALYZER), "--bundle", str(bundle),
+                 "--output-dir", str(Path(temp_dir) / "reports")],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = next((Path(temp_dir) / "reports").glob("report-*"))
+            analysis = json.loads((report / "analysis.json").read_text(encoding="utf-8"))
+            self.assertEqual(analysis["validation"]["status"], "invalid")
+            self.assertTrue(
+                any("collector-summary.md" in error for error in analysis["validation"]["errors"]),
+                analysis["validation"]["errors"],
+            )
+            # An invalid status alone is not enough: the analyzer must also stop
+            # trusting the manifest, the metadata, and every content-derived
+            # fact, leaving only the observation that the bundle is limited.
+            self.assertFalse(analysis["validation"]["manifest_valid"])
+            self.assertFalse(analysis["source_bundle"]["metadata_trusted"])
+            self.assertEqual(analysis["facts"], {})
+            self.assertEqual({item["id"] for item in analysis["observations"]}, {"OBS-BUNDLE-LIMITED"})
 
     def test_untrusted_unit_text_never_resolves_to_restart_no(self) -> None:
         """Each way of losing trust in unit-effective.txt, tested on its own."""

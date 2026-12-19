@@ -3,7 +3,105 @@
 Dates are UTC. Versions are the `COLLECTOR_VERSION` and `ANALYZER_VERSION`
 constants in the two tools; they move together.
 
-## Unreleased (2026-09-29)
+## 0.11.1 (December 2026)
+
+Apart from `--globoff` on the health probe, the collection commands, the bundle
+schema (1.2), and the observation rules are unchanged. This release rewords one statement in each tool's output, fixes
+three defects in what the tools promise, moves both versions to 0.11.1, and
+regenerates the examples.
+
+### Fixed
+
+- **`collect_systemd_evidence.sh`: one health URL now makes at most one request.** The
+  probe runs curl with `--globoff`. The URL check accepts `{`, `}`, `[`, and
+  `]` in the path, and curl expanded them: `/probe{a,b}` reached the server as
+  two requests, `/x[1-3]` as three. The README promised one GET, and a GET can
+  have side effects on the application.
+- **`collect_systemd_evidence.sh`: a collection record that cannot be built
+  stops the run.** `collector-summary.md` and `collection.json` are built by a
+  command substitution whose status was not checked, so a failure there left an
+  empty record in a bundle reported as created, with a manifest that verified.
+  Both now return the failure, and so do the values the records are built
+  from: the effective user ID, the two artifact counts behind
+  `collection_status`, and the state and health values in the summary. A failed
+  `id -u` had left `"euid": ,` (invalid JSON), and failed counts had labelled a
+  bundle missing an artifact `complete`, each in a bundle with a manifest
+  anchor. The run now exits 3 with no `collection.json` and no manifest. The
+  journal-access and systemd-version fields keep their documented fallbacks
+  and never stop the run: a group lookup that fails reads
+  `possibly_restricted`, and the version is the first line
+  `systemctl --version` printed, or `unknown` when it printed none.
+- **`analyze_evidence_bundle.py`: the three collection records are required.**
+  `command-outcomes.tsv`, `collection.json`, and `collector-summary.md` must
+  exist as regular files. A bundle with the summary removed together with its
+  manifest row, and everything rehashed to agree, was reported
+  `valid_with_limitations`; it is now `invalid`.
+
+### Changed
+
+- **Collector summary and analyzer report: the no-cause statement is
+  reworded.** `collector-summary.md` now closes with "This bundle is
+  observational. The collector names no cause and does not authorize a
+  restart, reload, reset, or other state-changing action." The statement names
+  the collector because a bundle can hold captured text that itself claims a
+  cause. The report banner in `analysis.md` reads "It names no cause and
+  authorizes no restart, reload, reset, or other state-changing action." The
+  analyzer's module docstring matches. The meaning is unchanged: neither tool
+  states a cause, and neither permits a state change.
+- **Collector comments:** the `--until` comment now says the bound filters by
+  entry timestamp rather than freezing the journal, and the health probe
+  comment explains `--globoff`.
+- **README:** the exit-code tables describe exit 3 fully (a late collector
+  failure can leave partial private files; the analyzer also exits 3 when it
+  cannot finish writing the report), the test count reads 62, and the
+  validation matrix lists the two new collector checks.
+- **`examples/`: both examples are regenerated** from the collector's
+  `--fixture` mode and the analyzer. The two statements, the collection time,
+  the version fields, and the manifest digests that depend on them change.
+  Every captured evidence artifact is byte-identical to the 0.11.0 examples,
+  and so is each `command-outcomes.tsv`.
+- **For anything that read the old wording:** a script that matched either
+  earlier statement by its text no longer matches. Neither statement is part of
+  a documented format; the validation state is in `analysis.json` and
+  `validation.status`, as before.
+
+### Added
+
+- **Analyzer tests (59 to 62):** the two statements appear where they belong,
+  the summary's closing paragraph and the banner directly above the parsed
+  state facts, in fresh output and both committed examples, and the earlier
+  wording appears in neither tool's source; an empty bundle directory exits 3
+  and creates no output directory; a bundle missing its summary, with every
+  digest made to agree, is invalid, and the analyzer withdraws trust from the
+  manifest, the metadata, and every parsed fact, leaving only the
+  bundle-limited observation.
+- **Collector tests:** a stubbed failure for each value the records depend
+  on. `cat` fails while each record is built; `id -u` fails with no output,
+  fails while printing a number, and succeeds with a value that is not a
+  number; each status count fails while printing a plausible count, a stub
+  that matches both counts fails with no output, and one count succeeds with
+  no output; each of the four summary reads fails while printing a plausible
+  value. Each stub must fire, then the run
+  must exit 3 with no "created" line, one bundle directory that keeps
+  `command-outcomes.tsv`, no `collection.json`, and no manifest. Removing any
+  one of these checks from the collector fails the suite. A `cat` control and
+  an `awk` control that match nothing must leave the run complete. A local
+  listener must receive exactly one request, for `/probe{a,b}[1-2]`, from a
+  health URL containing `{a,b}` and `[1-2]`.
+- **Collector test listeners:** the `.curlrc` test and the request-count test
+  use one listener script, and each starts its own instance, which binds a
+  port the system assigns and reports it only once the socket is listening.
+  A fixed port that another process held turned both tests into a skip while
+  the suite still passed, and a fixed one-second wait could start curl before
+  the listener was ready. A listener that cannot start, or is not ready within
+  20 seconds, now fails the suite; only a host without curl or python3 skips
+  them. The `.curlrc` test clears `CURL_HOME` and `XDG_CONFIG_HOME`, because a
+  `CURL_HOME` holding its own `.curlrc` stops curl reading the one the test
+  writes, and it requires the response body `ok`, captured with exit 0,
+  before it checks that nothing was redirected. The suite removes its
+  temporary directory even when a listener has already exited.
+
+## 0.11.0 follow-up (2026-09-29)
 
 No version change. The analyzer's output is byte-identical to 0.11.0.
 

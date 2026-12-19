@@ -97,13 +97,20 @@ contents at `--path` are never read, only metadata.
 
 It is not read-only in the absolute sense, and saying so would be sloppy. It
 creates a directory, writes files, and sets modes, all inside the output
-directory you name. With `--health-url` it issues one HTTP GET to a loopback
+directory you name. With `--health-url` it issues at most one HTTP GET to a loopback
 address you supply, and a GET is not guaranteed side-effect free on the
 application's side. That request runs `curl -q`, which stops curl reading
 `~/.curlrc`. Without it, a file in the caller's home directory can supply
 options as if they were arguments: change the method, add a second URL, or
 redirect the output to a path outside the bundle. A test reproduces that
-redirection and fails if the flag goes away.
+redirection and fails if the flag goes away. The request also runs with
+`--globoff`, so braces and brackets in the path are sent as literal characters;
+without it curl expands `/probe{a,b}` into two requests. Curl's usual URL
+handling still applies, so `.` and `..` segments are resolved before the
+request is sent, and a refused connection sends no request at all (the exit
+code is kept as evidence). A test starts its own listener on a port the system
+assigns, waits until it accepts connections, and fails if the listener cannot
+start or does not receive exactly one request for `/probe{a,b}[1-2]`.
 
 The safety boundary depends on PATH resolving to the real system commands. A
 caller who controls PATH controls what the collector runs, so run it in a
@@ -311,14 +318,17 @@ produce an `integrity_error` and retain nothing, an existing output directory
 must keep its own mode, the journal boundary must carry an explicit `UTC`
 suffix, and the health probe must refuse proxies.
 
-The 59 analyzer tests attack the bundle contract directly, with mutated copies of
-a good bundle: a manifest that omits a captured artifact, lists one twice, holds
+Most of the 62 analyzer tests attack the bundle contract directly, with mutated
+copies of a good bundle: a manifest that omits a captured artifact, lists one twice, holds
 only a header, or carries a malformed row; an unlisted file added to the
 directory; a modified `collection.json` or `command-outcomes.tsv`; a duplicated
 or unrecognized outcome row; a manifest exit code that disagrees with the
 outcomes; and an altered `manifest.sha256`. Each must be rejected, and a
 malformed row must fail cleanly rather than raise. One test walks every fixture
 and fails if a report cites an evidence file the bundle did not capture.
+Another removes `collector-summary.md` and its manifest row and rehashes the
+rest, so every digest agrees, and requires the bundle to come back invalid:
+the three collection records are required, not just covered.
 
 A second group proves the trust boundary rather than the parser. A duplicated or
 unrecognized outcome row, kept internally consistent with the manifest and its
@@ -447,7 +457,7 @@ Collector:
 |---|---|
 | 0 | The run completed. Individual command failures are evidence, recorded in `command-outcomes.tsv`, and do not change this. |
 | 2 | Usage error: a bad flag or argument. Nothing was collected. |
-| 3 | Environment error: a required command is missing, or the output parent could not be created or secured. Nothing was collected. |
+| 3 | Environment or output error: a required command is missing, the output parent could not be created or secured, or a collection record could not be built or written. No finished bundle was produced; after a late failure, partial private files can remain in the output directory. |
 
 A missing command is an environment problem rather than an operator mistake, so
 it gets its own exit class instead of being reported as a usage error.
@@ -458,7 +468,7 @@ Analyzer:
 |---|---|
 | 0 | A report was generated. **This says nothing about whether the bundle validated.** |
 | 2 | Usage error, including a bundle path that is missing or unsafe. |
-| 3 | The analyzer failed while reading the bundle. |
+| 3 | The analyzer could not read or process the bundle, or could not finish writing the report. A report directory left by a failed write is incomplete. |
 
 Validation state lives in the report and in `analysis.json`, deliberately, not
 in the analyzer's exit status. Automation should read
@@ -507,7 +517,7 @@ Recorded runs live in the validation matrix below.
 | Check | Status |
 |---|---|
 | Fixture suite, six scenarios | Passing |
-| Analyzer suite, 59 tests including adversarial bundles | Passing |
+| Analyzer suite, 62 tests including adversarial bundles | Passing |
 | Collector contract and safety tests | Passing |
 | ShellCheck at `--severity=style` | Clean |
 | Verifier behavior, systemd 255 | Reproduced directly |
@@ -516,6 +526,8 @@ Recorded runs live in the validation matrix below.
 | Drop-in handling by `systemd-analyze verify`, systemd 255 | Reproduced: a drop-in beside the fragment is read |
 | Untrusted-artifact gating (skipped file with a planted signal) | Passing |
 | A `.curlrc` cannot redirect the health probe's output | Passing |
+| One health URL makes at most one request, braces and brackets kept | Passing |
+| A collection record that cannot be built stops the run (exit 3) | Passing |
 | Trust withdrawal on a malformed outcome record | Passing |
 | Untrusted health evidence cannot report a failing probe | Passing |
 | Missing unit text cannot resolve to `Restart=no` | Passing |

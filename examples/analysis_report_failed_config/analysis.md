@@ -5,15 +5,15 @@
 | Field | Value |
 |---|---|
 | **Unit** | `example-api.service` |
-| **Collected at (UTC)** | `20260925T015333Z` |
-| **Collector version** | `0.11.0` |
-| **Analyzer version** | `0.11.0` |
+| **Collected at (UTC)** | `20261213T013808Z` |
+| **Collector version** | `0.11.1` |
+| **Analyzer version** | `0.11.1` |
 | **Collection mode** | `synthetic_fixture` |
 | **Journal access** | `not_applicable_fixture` |
-| **Computed manifest.tsv sha256** | `7363aa7b87c912ec73bdcef052f5e4ad9db3e7c6850265c48603ad9eeb56adf2` |
+| **Computed manifest.tsv sha256** | `645ace85d65772c1cdbb3208a881ecf990a4b27f01446f4ffe3fa05e4106fb91` |
 | **Validation status** | **valid_with_limitations** |
 
-> This report is evidence-linked and observational, with bounded review guidance. It identifies no root cause and authorizes no restart, reload, reset, or other state-changing action.
+> This report is evidence-linked and observational, with bounded review guidance. It names no cause and authorizes no restart, reload, reset, or other state-changing action.
 
 ## Parsed State Facts
 

@@ -55,7 +55,17 @@ if grep -nE 'curl[[:space:]].*(-L|--location)' "${COLLECTOR_SCRIPT}"; then
 fi
 
 TEMPORARY_ROOT="$(mktemp -d)";
-trap 'rm -rf "${TEMPORARY_ROOT}"' EXIT;
+LISTENER_PID="";
+# Cleanup must run even when the listener has already exited: under set -e a
+# failed kill would otherwise end the trap before the temporary tree is removed.
+cleanup_test_run() {
+  if [[ -n "${LISTENER_PID}" ]]; then
+    kill "${LISTENER_PID}" 2>/dev/null || true;
+    wait "${LISTENER_PID}" 2>/dev/null || true;
+  fi;
+  rm -rf "${TEMPORARY_ROOT}";
+}
+trap cleanup_test_run EXIT;
 # Per-run capture files: two concurrent suite runs must not overwrite each other.
 TEST_STDOUT_FILE="${TEMPORARY_ROOT}/command.stdout";
 TEST_STDERR_FILE="${TEMPORARY_ROOT}/command.stderr";
@@ -318,30 +328,256 @@ grep -q '"health_url_supplied": false' "${FIXTURE_EVIDENCE_BUNDLE}/collection.js
 grep -q -- "curl -q --noproxy" "${COLLECTOR_SCRIPT}" \
   || fail "the health probe does not disable curl configuration files";
 
+# The two health probe tests need a local HTTP listener. It binds a port the
+# system assigns, so another process on a fixed port cannot turn a test into a
+# skip, and it writes that port only after the socket is listening, so the test
+# waits until the listener is ready, for at most 20 seconds of wall time,
+# instead of sleeping a fixed time. It records the path of every GET.
+# A listener that cannot start fails the suite; only a host without curl or
+# python3 skips these tests.
+LISTENER_SCRIPT="${TEMPORARY_ROOT}/counting_listener.py";
+cat > "${LISTENER_SCRIPT}" <<'LISTENER_SOURCE'
+import http.server
+import os
+import sys
+
+port_file, request_log = sys.argv[1], sys.argv[2]
+
+
+class CountingHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(request_log, "a", encoding="utf-8") as handle:
+            handle.write("GET " + self.path + "\n")
+        body = b"ok\n"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *arguments):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), CountingHandler)
+with open(port_file + ".writing", "w", encoding="utf-8") as handle:
+    handle.write(str(server.server_address[1]))
+os.replace(port_file + ".writing", port_file)
+server.serve_forever()
+LISTENER_SOURCE
+start_counting_listener() {
+  local listener_name="${1}";
+  local ready_deadline=$((SECONDS + 20));
+  LISTENER_PORT_FILE="${TEMPORARY_ROOT}/${listener_name}.port";
+  LISTENER_REQUEST_LOG="${TEMPORARY_ROOT}/${listener_name}.requests";
+  : > "${LISTENER_REQUEST_LOG}";
+  python3 -I "${LISTENER_SCRIPT}" "${LISTENER_PORT_FILE}" "${LISTENER_REQUEST_LOG}" > /dev/null 2>&1 &
+  LISTENER_PID="${!}";
+  while [[ ! -s "${LISTENER_PORT_FILE}" ]]; do
+    kill -0 "${LISTENER_PID}" 2>/dev/null \
+      || fail "the ${listener_name} listener exited before it was ready";
+    [[ "${SECONDS}" -lt "${ready_deadline}" ]] \
+      || fail "the ${listener_name} listener was not ready within 20 seconds";
+    sleep 0.1;
+  done;
+  LISTENER_PORT="$(cat "${LISTENER_PORT_FILE}")";
+  [[ "${LISTENER_PORT}" =~ ^[0-9]+$ ]] \
+    || fail "the ${listener_name} listener reported port '${LISTENER_PORT}'";
+}
+stop_counting_listener() {
+  kill "${LISTENER_PID}" 2>/dev/null || true;
+  wait "${LISTENER_PID}" 2>/dev/null || true;
+  LISTENER_PID="";
+}
+
 if command -v curl > /dev/null 2>&1 && command -v python3 > /dev/null 2>&1; then
   CURLRC_HOME="${TEMPORARY_ROOT}/curlrc_home";
   ESCAPE_TARGET="${TEMPORARY_ROOT}/escaped_by_curlrc.txt";
   mkdir -p "${CURLRC_HOME}";
   printf 'output = %s\n' "${ESCAPE_TARGET}" > "${CURLRC_HOME}/.curlrc";
-  HEALTH_PORT=18099;
-  python3 -m http.server "${HEALTH_PORT}" --bind 127.0.0.1 > /dev/null 2>&1 &
-  HEALTH_SERVER_PID=$!;
-  sleep 1;
-  if kill -0 "${HEALTH_SERVER_PID}" 2>/dev/null; then
-    CURLRC_PARENT="${TEMPORARY_ROOT}/curlrc_bundle";
-    HOME="${CURLRC_HOME}" bash "${COLLECTOR_SCRIPT}" --unit nonexistent-for-tests.service \
-      --output-dir "${CURLRC_PARENT}" --health-url "http://127.0.0.1:${HEALTH_PORT}/" > /dev/null 2>&1 || true;
-    kill "${HEALTH_SERVER_PID}" 2>/dev/null || true;
-    wait "${HEALTH_SERVER_PID}" 2>/dev/null || true;
-    [[ ! -e "${ESCAPE_TARGET}" ]] \
-      || fail "a .curlrc redirected collector output outside the bundle";
-    CURLRC_BUNDLE="$(find "${CURLRC_PARENT}" -maxdepth 1 -mindepth 1 -type d -name 'evidence-*' | head -n 1)";
-    assert_file "${CURLRC_BUNDLE}/health.txt";
-  else
-    printf 'skipped: curl configuration test needs a local listener\n';
-  fi;
+  start_counting_listener curlrc;
+  CURLRC_PARENT="${TEMPORARY_ROOT}/curlrc_bundle";
+  # CURL_HOME and XDG_CONFIG_HOME are cleared: when CURL_HOME names a directory
+  # with its own .curlrc, curl never reads the one under HOME, and this test
+  # would pass with -q removed.
+  env -u CURL_HOME -u XDG_CONFIG_HOME HOME="${CURLRC_HOME}" bash "${COLLECTOR_SCRIPT}" --unit nonexistent-for-tests.service \
+    --output-dir "${CURLRC_PARENT}" --health-url "http://127.0.0.1:${LISTENER_PORT}/" > /dev/null 2>&1 || true;
+  stop_counting_listener;
+  [[ ! -e "${ESCAPE_TARGET}" ]] \
+    || fail "a .curlrc redirected collector output outside the bundle";
+  CURLRC_BUNDLE="$(find "${CURLRC_PARENT}" -maxdepth 1 -mindepth 1 -type d -name 'evidence-*' | head -n 1)";
+  assert_file "${CURLRC_BUNDLE}/health.txt";
+  # The missing outside file proves something only after a real response: a
+  # request that got no body would leave nothing to redirect either way.
+  [[ "$(cat "${CURLRC_BUNDLE}/health.txt")" == "ok" ]] \
+    || fail "the .curlrc test got no health response body, so the redirection check proved nothing";
+  [[ "$(awk -F'\t' '$1=="health.txt" {print $3 "/" $4}' "${CURLRC_BUNDLE}/command-outcomes.tsv")" == "captured/0" ]] \
+    || fail "the .curlrc test health request was not captured with exit 0";
+  CURLRC_REQUEST_COUNT="$(wc -l < "${LISTENER_REQUEST_LOG}")";
+  [[ "${CURLRC_REQUEST_COUNT}" -eq 1 ]] \
+    || fail "the .curlrc test listener received ${CURLRC_REQUEST_COUNT} requests, expected exactly 1";
 else
   printf 'skipped: curl configuration test needs curl and python3\n';
+fi;
+
+# A collection record that could not be built must stop the run. Before this
+# was fixed, a failed command substitution left an empty collector-summary.md
+# or collection.json in a bundle reported as created, with a manifest that
+# verified. Each stub below fails only the call it targets and leaves a marker
+# file, so a test can show the targeted failure happened and not some earlier
+# one. The id and awk stubs print STUB_OUTPUT and exit with STUB_EXIT, and the
+# awk stub fires only for the program containing STUB_TARGET, so every check
+# has its own case: a plausible value with a failing exit shows the exit status
+# is checked, and a successful exit with a value that is not a number shows the
+# value is checked. A run stopped this way keeps its evidence and its outcome record, has no
+# collection.json and no manifest anchor, and is never announced as created.
+STUB_MARKER="${TEMPORARY_ROOT}/stub_fired";
+REAL_CAT_PATH="$(type -P cat)";
+REAL_ID_PATH="$(type -P id)";
+REAL_AWK_PATH="$(type -P awk)";
+RECORD_STUB_DIRECTORY="${TEMPORARY_ROOT}/record_stub_path";
+ID_STUB_DIRECTORY="${TEMPORARY_ROOT}/id_stub_path";
+AWK_STUB_DIRECTORY="${TEMPORARY_ROOT}/awk_stub_path";
+mkdir -p "${RECORD_STUB_DIRECTORY}" "${ID_STUB_DIRECTORY}" "${AWK_STUB_DIRECTORY}";
+cat > "${RECORD_STUB_DIRECTORY}/cat" <<'RECORD_STUB'
+#!/bin/bash
+if [ "$#" -gt 0 ]; then exec "${STUB_REAL_CAT}" "$@"; fi;
+stub_input="$(mktemp)";
+"${STUB_REAL_CAT}" > "${stub_input}";
+if [ "$(head -n 1 "${stub_input}")" = "${STUB_FAIL_LINE}" ]; then rm -f "${stub_input}"; : > "${STUB_MARKER}"; exit 1; fi;
+"${STUB_REAL_CAT}" "${stub_input}";
+rm -f "${stub_input}";
+RECORD_STUB
+cat > "${ID_STUB_DIRECTORY}/id" <<'ID_STUB'
+#!/bin/bash
+if [ "${1:-}" = "-u" ]; then
+  : > "${STUB_MARKER}";
+  if [ -n "${STUB_OUTPUT}" ]; then printf '%s\n' "${STUB_OUTPUT}"; fi;
+  exit "${STUB_EXIT}";
+fi;
+exec "${STUB_REAL_ID}" "$@";
+ID_STUB
+cat > "${AWK_STUB_DIRECTORY}/awk" <<'AWK_STUB'
+#!/bin/bash
+if [ -z "${STUB_TARGET:-}" ]; then exec "${STUB_REAL_AWK}" "$@"; fi;
+for stub_argument in "$@"; do
+  case "${stub_argument}" in
+    *"${STUB_TARGET}"*)
+      : > "${STUB_MARKER}";
+      if [ -n "${STUB_OUTPUT}" ]; then printf '%s\n' "${STUB_OUTPUT}"; fi;
+      exit "${STUB_EXIT}";;
+  esac;
+done;
+exec "${STUB_REAL_AWK}" "$@";
+AWK_STUB
+chmod 755 "${RECORD_STUB_DIRECTORY}/cat" "${ID_STUB_DIRECTORY}/id" "${AWK_STUB_DIRECTORY}/awk";
+
+# Arguments: label, stub directory, fixture, line the cat stub fails on (or
+# none), and whether collector-summary.md should exist after the stop. The id
+# and awk stubs read STUB_TARGET, STUB_OUTPUT, and STUB_EXIT as set before the
+# call.
+assert_record_failure_stops_the_run() {
+  local failure_label="${1}";
+  local stub_directory="${2}";
+  local fixture_name="${3}";
+  local fail_line="${4}";
+  local summary_expected="${5}";
+  local failure_parent="${TEMPORARY_ROOT}/record_failure_${failure_label}";
+  local failure_output failure_status failure_bundle bundle_count;
+  rm -f "${STUB_MARKER}";
+  set +e;
+  failure_output="$(STUB_MARKER="${STUB_MARKER}" STUB_REAL_CAT="${REAL_CAT_PATH}" STUB_REAL_ID="${REAL_ID_PATH}" STUB_REAL_AWK="${REAL_AWK_PATH}" STUB_FAIL_LINE="${fail_line}" STUB_TARGET="${STUB_TARGET}" STUB_OUTPUT="${STUB_OUTPUT}" STUB_EXIT="${STUB_EXIT}" PATH="${stub_directory}:${PATH}" \
+    bash "${COLLECTOR_SCRIPT}" --unit example-api.service --output-dir "${failure_parent}" --fixture "${fixture_name}" 2>&1)";
+  failure_status="$?";
+  set -e;
+  [[ -f "${STUB_MARKER}" ]] \
+    || fail "${failure_label}: the stub never fired, so the targeted failure was not tested";
+  [[ "${failure_status}" -eq 3 ]] \
+    || fail "${failure_label}: the run exited ${failure_status}, expected 3";
+  [[ "${failure_output}" != *"Evidence bundle created"* ]] \
+    || fail "${failure_label}: the run was still announced as created";
+  bundle_count="$(find "${failure_parent}" -mindepth 1 -maxdepth 1 -type d -name 'evidence-*' | wc -l)";
+  [[ "${bundle_count}" -eq 1 ]] \
+    || fail "${failure_label}: expected one bundle directory, found ${bundle_count}";
+  failure_bundle="$(find "${failure_parent}" -mindepth 1 -maxdepth 1 -type d -name 'evidence-*')";
+  assert_file "${failure_bundle}/command-outcomes.tsv";
+  [[ ! -e "${failure_bundle}/collection.json" ]] \
+    || fail "${failure_label}: collection.json was written";
+  [[ ! -e "${failure_bundle}/manifest.sha256" && ! -e "${failure_bundle}/manifest.tsv" ]] \
+    || fail "${failure_label}: a manifest was written";
+  if [[ "${summary_expected}" == "yes" ]]; then
+    assert_file "${failure_bundle}/collector-summary.md";
+  else
+    [[ ! -e "${failure_bundle}/collector-summary.md" ]] \
+      || fail "${failure_label}: collector-summary.md was written";
+  fi;
+}
+STUB_TARGET=""; STUB_OUTPUT=""; STUB_EXIT=1;
+assert_record_failure_stops_the_run summary_build "${RECORD_STUB_DIRECTORY}" failed_config "# Evidence Collection Summary" no;
+assert_record_failure_stops_the_run metadata_build "${RECORD_STUB_DIRECTORY}" failed_config "{" yes;
+assert_record_failure_stops_the_run effective_user_id "${ID_STUB_DIRECTORY}" failed_config none yes;
+STUB_OUTPUT="1000"; STUB_EXIT=1;
+assert_record_failure_stops_the_run effective_user_id_fails_with_a_number "${ID_STUB_DIRECTORY}" failed_config none yes;
+STUB_OUTPUT="abc"; STUB_EXIT=0;
+assert_record_failure_stops_the_run effective_user_id_not_a_number "${ID_STUB_DIRECTORY}" failed_config none yes;
+# The awk targets below are awk program text, matched literally, so the
+# dollar signs inside the single quotes are meant to stay unexpanded.
+# shellcheck disable=SC2016
+{
+  STUB_TARGET='END {print n+0}'; STUB_OUTPUT=""; STUB_EXIT=1;
+  assert_record_failure_stops_the_run status_count "${AWK_STUB_DIRECTORY}" incomplete_bundle none yes;
+  STUB_TARGET='$3=="integrity_error"'; STUB_OUTPUT="0"; STUB_EXIT=1;
+  assert_record_failure_stops_the_run missing_artifact_count "${AWK_STUB_DIRECTORY}" incomplete_bundle none yes;
+  STUB_TARGET='$3=="captured"'; STUB_OUTPUT="0"; STUB_EXIT=1;
+  assert_record_failure_stops_the_run nonzero_exit_count "${AWK_STUB_DIRECTORY}" failed_config none yes;
+  # An empty count that exits 0 reads as 0 in bash arithmetic, so only the
+  # digit check stops it.
+  STUB_TARGET='$3=="integrity_error"'; STUB_OUTPUT=""; STUB_EXIT=0;
+  assert_record_failure_stops_the_run artifact_count_empty "${AWK_STUB_DIRECTORY}" incomplete_bundle none yes;
+  STUB_TARGET='$1=="ActiveState"'; STUB_OUTPUT="active"; STUB_EXIT=1;
+  assert_record_failure_stops_the_run summary_active_state "${AWK_STUB_DIRECTORY}" failed_config none no;
+  STUB_TARGET='$1=="Result"'; STUB_OUTPUT="success"; STUB_EXIT=1;
+  assert_record_failure_stops_the_run summary_unit_result "${AWK_STUB_DIRECTORY}" failed_config none no;
+  STUB_TARGET='$1=="health.txt" {print $3}'; STUB_OUTPUT="captured"; STUB_EXIT=1;
+  assert_record_failure_stops_the_run summary_health_status "${AWK_STUB_DIRECTORY}" failed_config none no;
+  STUB_TARGET='$1=="health.txt" {print $4}'; STUB_OUTPUT="0"; STUB_EXIT=1;
+  assert_record_failure_stops_the_run summary_health_exit_code "${AWK_STUB_DIRECTORY}" failed_config none no;
+}
+
+# Controls: the same cat stub with a line no record starts with, and the awk
+# stub with a target no program contains, must change nothing, so the stops
+# above come from the targeted failures.
+CONTROL_PARENT="${TEMPORARY_ROOT}/record_failure_control";
+rm -f "${STUB_MARKER}";
+STUB_MARKER="${STUB_MARKER}" STUB_REAL_CAT="${REAL_CAT_PATH}" STUB_FAIL_LINE="no record starts with this line" PATH="${RECORD_STUB_DIRECTORY}:${PATH}" \
+  bash "${COLLECTOR_SCRIPT}" --unit example-api.service --output-dir "${CONTROL_PARENT}" --fixture failed_config > /dev/null 2>&1 \
+  || fail "the control run with a stub that matches nothing did not complete";
+[[ ! -e "${STUB_MARKER}" ]] || fail "the control stub fired";
+[[ -n "$(find "${CONTROL_PARENT}" -mindepth 2 -maxdepth 2 -name manifest.sha256)" ]] \
+  || fail "the control run produced no manifest anchor";
+AWK_CONTROL_PARENT="${TEMPORARY_ROOT}/record_failure_awk_control";
+rm -f "${STUB_MARKER}";
+STUB_MARKER="${STUB_MARKER}" STUB_REAL_AWK="${REAL_AWK_PATH}" STUB_TARGET="no awk program contains this text" STUB_OUTPUT="0" STUB_EXIT=1 PATH="${AWK_STUB_DIRECTORY}:${PATH}" \
+  bash "${COLLECTOR_SCRIPT}" --unit example-api.service --output-dir "${AWK_CONTROL_PARENT}" --fixture incomplete_bundle > /dev/null 2>&1 \
+  || fail "the awk control run with a target that matches nothing did not complete";
+[[ ! -e "${STUB_MARKER}" ]] || fail "the awk control stub fired";
+[[ -n "$(find "${AWK_CONTROL_PARENT}" -mindepth 2 -maxdepth 2 -name manifest.sha256)" ]] \
+  || fail "the awk control run produced no manifest anchor";
+
+# One supplied health URL means one request. curl expands {a,b} and [1-3] in a
+# URL into several requests unless --globoff is given, and the URL check
+# accepts both characters in the path.
+if command -v curl > /dev/null 2>&1 && command -v python3 > /dev/null 2>&1; then
+  start_counting_listener glob;
+  bash "${COLLECTOR_SCRIPT}" --unit nonexistent-for-tests.service --output-dir "${TEMPORARY_ROOT}/glob_bundle" \
+    --health-url "http://127.0.0.1:${LISTENER_PORT}/probe{a,b}[1-2]" > /dev/null 2>&1 || true;
+  stop_counting_listener;
+  GLOB_REQUEST_COUNT="$(wc -l < "${LISTENER_REQUEST_LOG}")";
+  [[ "${GLOB_REQUEST_COUNT}" -eq 1 ]] \
+    || fail "one health URL produced ${GLOB_REQUEST_COUNT} requests, expected 1";
+  [[ "$(cat "${LISTENER_REQUEST_LOG}")" == 'GET /probe{a,b}[1-2]' ]] \
+    || fail "the health request path was not sent as written: $(cat "${LISTENER_REQUEST_LOG}")";
+else
+  printf 'skipped: health request count test needs curl and python3\n';
 fi;
 
 printf 'Collector tests passed.\n';

@@ -1,10 +1,10 @@
 {
   "schema_version": "1.2",
-  "collector_version": "0.11.0",
-  "collected_at_utc": "20260925T015333Z",
+  "collector_version": "0.11.1",
+  "collected_at_utc": "20261213T013808Z",
   "unit": "example-api.service",
   "journal_since": "-30 min",
-  "journal_until_utc": "2026-09-25 01:53:33 UTC",
+  "journal_until_utc": "2026-12-13 01:38:08 UTC",
   "inputs": {
     "health_url_supplied": false,
     "health_target": "none",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Evidence Tool collector v0.11.0
+# Evidence Tool collector v0.11.1
 # Purpose: Create a private, read-only evidence bundle for one explicit systemd service.
 # Safety boundary: this script performs no systemd service-state changes. It writes
 # only inside its own output directory and invokes no sudo.
@@ -8,7 +8,7 @@ set -u;
 set -o pipefail;
 umask 077;
 
-readonly COLLECTOR_VERSION="0.11.0";
+readonly COLLECTOR_VERSION="0.11.1";
 
 UNIT_NAME="";
 OUTPUT_PARENT_DIRECTORY="";
@@ -587,8 +587,9 @@ collect_live_bundle() {
   capture_command "systemctl-show.txt" "systemctl_show" systemctl show "${UNIT_NAME}" \
     --property=Id,LoadState,ActiveState,SubState,Result,MainPID,ExecMainCode,ExecMainStatus,NRestarts,Restart,RestartUSec,TimeoutStartUSec,TimeoutStopUSec,User,Group,WorkingDirectory,FragmentPath,DropInPaths;
   capture_command "unit-effective.txt" "systemctl_cat" systemctl cat "${UNIT_NAME}";
-  # --until fixes the far edge of the window, so the slice cannot quietly grow
-  # to include entries written after collection started.
+  # --until fixes the far edge of the window by entry timestamp, so entries
+  # timestamped after the recorded bound are left out. It filters by timestamp;
+  # it is not a snapshot of the journal.
   capture_command "journal.txt" "journalctl_unit" journalctl --unit="${UNIT_NAME}" --since="${JOURNAL_SINCE}" --until="${JOURNAL_UNTIL_UTC}" --no-pager --output=short-iso;
 
   local main_process_id;
@@ -613,8 +614,10 @@ collect_live_bundle() {
     # -q must come first: without it curl reads ~/.curlrc and treats its lines as
     # command-line options, so a file on the host could turn this into a POST, a
     # second URL, or a write outside the bundle. --noproxy keeps a proxy variable
-    # in the environment from sending a loopback URL off the host.
-    curl -q --noproxy '*' --fail --silent --show-error --max-time 5 --max-redirs 0 "${HEALTH_URL}" > "${health_temporary_file}" 2> "${EVIDENCE_BUNDLE_DIRECTORY}/.health.stderr";
+    # in the environment from sending a loopback URL off the host. --globoff
+    # sends braces and brackets in the path as written: curl would otherwise
+    # expand /x{a,b} into two requests, and the URL check allows both characters.
+    curl -q --noproxy '*' --globoff --fail --silent --show-error --max-time 5 --max-redirs 0 "${HEALTH_URL}" > "${health_temporary_file}" 2> "${EVIDENCE_BUNDLE_DIRECTORY}/.health.stderr";
     local health_exit_code=$?;
     if redact_to_file "${health_temporary_file}" "${EVIDENCE_BUNDLE_DIRECTORY}/health.txt" \
       && redact_to_file "${EVIDENCE_BUNDLE_DIRECTORY}/.health.stderr" "${EVIDENCE_BUNDLE_DIRECTORY}/health.stderr"; then
@@ -657,12 +660,16 @@ write_collector_summary() {
   local active_state="unknown";
   local unit_result="unknown";
   local health_note="not requested";
-  [[ -f "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt" ]] && active_state="$(awk -F= '$1=="ActiveState" {print $2}' "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt" | head -n 1)";
-  [[ -f "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt" ]] && unit_result="$(awk -F= '$1=="Result" {print $2}' "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt" | head -n 1)";
+  # Every value below is checked as it is read: a summary built from a failed
+  # read would describe the bundle wrongly while looking complete.
+  if [[ -f "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt" ]]; then
+    active_state="$(awk -F= '$1=="ActiveState" {print $2; exit}' "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt")" || return 1;
+    unit_result="$(awk -F= '$1=="Result" {print $2; exit}' "${EVIDENCE_BUNDLE_DIRECTORY}/systemctl-show.txt")" || return 1;
+  fi;
   if [[ -n "${HEALTH_URL}" || -n "${FIXTURE_SCENARIO}" ]]; then
     local health_exit_code health_status;
-    health_status="$(awk -F'\t' '$1=="health.txt" {print $3}' "${COMMAND_OUTCOMES_FILE}" | tail -n 1)";
-    health_exit_code="$(awk -F'\t' '$1=="health.txt" {print $4}' "${COMMAND_OUTCOMES_FILE}" | tail -n 1)";
+    health_status="$(awk -F'\t' '$1=="health.txt" {print $3}' "${COMMAND_OUTCOMES_FILE}" | tail -n 1)" || return 1;
+    health_exit_code="$(awk -F'\t' '$1=="health.txt" {print $4}' "${COMMAND_OUTCOMES_FILE}" | tail -n 1)" || return 1;
     case "${health_status}" in
       captured) health_note="captured with exit code ${health_exit_code:-unknown}; a nonzero exit can be target evidence";;
       integrity_error) health_note="integrity error; the artifact was not retained";;
@@ -683,11 +690,11 @@ write_collector_summary() {
 - **Captured Result:** ${unit_result:-unknown}
 - **Health evidence:** ${health_note}
 
-This bundle is observational. It does not identify a root cause and does not authorize a restart,
-reload, reset, or other state-changing action. Review it with docs/review_guide.md
-in the repository that produced this bundle.
+This bundle is observational. The collector names no cause and does not authorize
+a restart, reload, reset, or other state-changing action. Review it with
+docs/review_guide.md in the repository that produced this bundle.
 EOF
-)";
+)" || return 1;
   write_private_text_file "${EVIDENCE_BUNDLE_DIRECTORY}/collector-summary.md" "${summary_content}
 " || return 1;
 }
@@ -696,9 +703,10 @@ EOF
 # filtering is silent. Recording the privilege context lets a reader tell a
 # quiet slice from an empty one.
 journal_access_note() {
+  local effective_user_id="${1}";
   if [[ -n "${FIXTURE_SCENARIO}" ]]; then
     printf 'not_applicable_fixture';
-  elif [[ "$(id -u)" -eq 0 ]]; then
+  elif [[ "${effective_user_id}" -eq 0 ]]; then
     printf 'full_as_root';
   elif id -nG 2>/dev/null | tr ' ' '\n' | grep -qx 'systemd-journal'; then
     printf 'full_via_systemd_journal_group';
@@ -716,8 +724,9 @@ journal_access_note() {
 #   partial                        an artifact the collector attempted is absent
 collection_status_value() {
   local missing_artifact_count nonzero_exit_count;
-  missing_artifact_count="$(awk -F'\t' 'NR>1 && ($3=="integrity_error" || $3=="unavailable") {n++} END {print n+0}' "${COMMAND_OUTCOMES_FILE}")";
-  nonzero_exit_count="$(awk -F'\t' 'NR>1 && $3=="captured" && $4 != "" && $4 != "0" {n++} END {print n+0}' "${COMMAND_OUTCOMES_FILE}")";
+  missing_artifact_count="$(awk -F'\t' 'NR>1 && ($3=="integrity_error" || $3=="unavailable") {n++} END {print n+0}' "${COMMAND_OUTCOMES_FILE}")" || return 1;
+  nonzero_exit_count="$(awk -F'\t' 'NR>1 && $3=="captured" && $4 != "" && $4 != "0" {n++} END {print n+0}' "${COMMAND_OUTCOMES_FILE}")" || return 1;
+  [[ "${missing_artifact_count}" =~ ^[0-9]+$ && "${nonzero_exit_count}" =~ ^[0-9]+$ ]] || return 1;
   if [[ "${missing_artifact_count}" -gt 0 ]]; then
     printf 'partial';
   elif [[ "${nonzero_exit_count}" -gt 0 ]]; then
@@ -742,6 +751,15 @@ write_collection_json() {
   local artifact_count_value="${1}";
   local collection_mode="live_read_only";
   [[ -n "${FIXTURE_SCENARIO}" ]] && collection_mode="synthetic_fixture";
+  # The values that decide what the record says are computed and checked first.
+  # A failure inside the here-document would not reach the status check below,
+  # and would leave a record that is malformed or wrong but still anchored.
+  local collection_status effective_user_id journal_access systemd_version_text;
+  collection_status="$(collection_status_value)" || return 1;
+  effective_user_id="$(id -u)" || return 1;
+  [[ "${effective_user_id}" =~ ^[0-9]+$ ]] || return 1;
+  journal_access="$(journal_access_note "${effective_user_id}")" || return 1;
+  systemd_version_text="$(host_systemd_version)" || return 1;
   local collection_metadata;
   collection_metadata="$(cat <<EOF
 {
@@ -765,11 +783,11 @@ write_collection_json() {
   },
   "fixture_scenario": "$(json_escape "${FIXTURE_SCENARIO:-}")",
   "artifact_count": ${artifact_count_value},
-  "collection_status": "$(collection_status_value)",
+  "collection_status": "${collection_status}",
   "collection_context": {
-    "euid": $(id -u),
-    "journal_access": "$(journal_access_note)",
-    "systemd_version": "$(json_escape "$(host_systemd_version)")"
+    "euid": ${effective_user_id},
+    "journal_access": "${journal_access}",
+    "systemd_version": "$(json_escape "${systemd_version_text}")"
   },
   "privacy": {
     "output_mode": "0700",
@@ -780,7 +798,7 @@ write_collection_json() {
   }
 }
 EOF
-)";
+)" || return 1;
   write_private_text_file "${EVIDENCE_BUNDLE_DIRECTORY}/collection.json" "${collection_metadata}
 " || return 1;
 }
